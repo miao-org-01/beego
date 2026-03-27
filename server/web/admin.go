@@ -116,6 +116,7 @@ func registerAdmin() error {
 		beeAdminApp.Router("/task", c, "get:TaskStatus")
 		beeAdminApp.Router("/listconf", c, "get:ListConf")
 		beeAdminApp.Router("/metrics", c, "get:PrometheusMetrics")
+		beeAdminApp.Router("/pipeline", c, "get:PipelineQueue;post:PipelineQueue")
 
 		go beeAdminApp.Run()
 	}

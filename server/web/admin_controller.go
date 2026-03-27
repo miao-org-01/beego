@@ -262,6 +262,283 @@ func (a *adminController) ListConf() {
 	}
 }
 
+// ── Pipeline Queue & Alert Strategy ─────────────────────────────────────────
+
+// PipelineItem represents a single pipeline entry on the kanban board.
+type PipelineItem struct {
+	Name     string
+	Branch   string
+	Trigger  string
+	Elapsed  string
+	Duration string
+	Progress int
+	Position int
+	Success  bool
+}
+
+// PipelineStats holds summary counters for the kanban header row.
+type PipelineStats struct {
+	Running        int
+	Queued         int
+	MaxConcurrency int
+	FreeSlots      int
+	MaxWaitMin     int
+}
+
+// NotifyChannels holds per-channel enable flags for one alert rule.
+type NotifyChannels struct {
+	Email    bool
+	Webhook  bool
+	DingTalk bool
+}
+
+// PipelineAlertConfig holds the full alert strategy configuration.
+type PipelineAlertConfig struct {
+	// Rule 1 – Queue Backlog
+	QueueBacklogEnabled   bool
+	QueueBacklogThreshold int
+	QueueBacklogSeverity  string
+	QueueBacklogChannels  NotifyChannels
+	QueueBacklogCooldown  int
+
+	// Rule 2 – Wait Timeout
+	WaitTimeoutEnabled   bool
+	WaitTimeoutThreshold int
+	WaitTimeoutSeverity  string
+	WaitTimeoutChannels  NotifyChannels
+	WaitTimeoutCooldown  int
+
+	// Rule 3 – Concurrent Slot Exhaustion
+	SlotExhaustEnabled   bool
+	SlotExhaustThreshold int
+	SlotExhaustSeverity  string
+	SlotExhaustChannels  NotifyChannels
+	SlotExhaustCooldown  int
+
+	// Rule 4 – Execution Timeout
+	ExecTimeoutEnabled   bool
+	ExecTimeoutThreshold int
+	ExecTimeoutSeverity  string
+	ExecTimeoutChannels  NotifyChannels
+	ExecTimeoutCooldown  int
+
+	// Rule 5 – Failure Rate
+	FailureRateEnabled   bool
+	FailureRateWindow    int
+	FailureRateThreshold int
+	FailureRateSeverity  string
+	FailureRateChannels  NotifyChannels
+	FailureRateCooldown  int
+
+	// Rule 6 – Queue Growth Rate
+	QueueGrowthEnabled   bool
+	QueueGrowthThreshold int
+	QueueGrowthSeverity  string
+	QueueGrowthChannels  NotifyChannels
+	QueueGrowthCooldown  int
+
+	// Notification channel endpoints
+	NotifyEmailRecipients string
+	NotifySmtpHost        string
+	NotifyWebhookURL      string
+	NotifyDingTalkToken   string
+}
+
+// defaultPipelineAlertConfig returns the built-in recommended defaults.
+func defaultPipelineAlertConfig() PipelineAlertConfig {
+	return PipelineAlertConfig{
+		QueueBacklogEnabled:   true,
+		QueueBacklogThreshold: 10,
+		QueueBacklogSeverity:  "warning",
+		QueueBacklogChannels:  NotifyChannels{Email: true},
+		QueueBacklogCooldown:  30,
+
+		WaitTimeoutEnabled:   true,
+		WaitTimeoutThreshold: 30,
+		WaitTimeoutSeverity:  "critical",
+		WaitTimeoutChannels:  NotifyChannels{Email: true, DingTalk: true},
+		WaitTimeoutCooldown:  15,
+
+		SlotExhaustEnabled:   true,
+		SlotExhaustThreshold: 10,
+		SlotExhaustSeverity:  "warning",
+		SlotExhaustChannels:  NotifyChannels{Webhook: true},
+		SlotExhaustCooldown:  20,
+
+		ExecTimeoutEnabled:   true,
+		ExecTimeoutThreshold: 60,
+		ExecTimeoutSeverity:  "critical",
+		ExecTimeoutChannels:  NotifyChannels{Email: true, DingTalk: true},
+		ExecTimeoutCooldown:  10,
+
+		FailureRateEnabled:   true,
+		FailureRateWindow:    20,
+		FailureRateThreshold: 30,
+		FailureRateSeverity:  "warning",
+		FailureRateChannels:  NotifyChannels{Email: true},
+		FailureRateCooldown:  60,
+
+		QueueGrowthEnabled:   false,
+		QueueGrowthThreshold: 15,
+		QueueGrowthSeverity:  "warning",
+		QueueGrowthChannels:  NotifyChannels{Webhook: true},
+		QueueGrowthCooldown:  30,
+	}
+}
+
+// globalPipelineAlertConfig is the in-memory store for the current config.
+// In production this would be backed by persistent storage.
+var globalPipelineAlertConfig = defaultPipelineAlertConfig()
+
+// mockPipelineData returns representative kanban data for demonstration.
+func mockPipelineData() ([]PipelineItem, []PipelineItem, []PipelineItem, PipelineStats) {
+	running := []PipelineItem{
+		{Name: "backend-ci", Branch: "main", Trigger: "alice", Elapsed: "4m32s", Progress: 72},
+		{Name: "frontend-build", Branch: "feature/login", Trigger: "bob", Elapsed: "1m18s", Progress: 20},
+		{Name: "e2e-tests", Branch: "release/2.4", Trigger: "ci-bot", Elapsed: "9m05s", Progress: 90},
+	}
+	queued := []PipelineItem{
+		{Name: "backend-ci", Branch: "feature/auth", Trigger: "carol", Elapsed: "12m", Position: 1},
+		{Name: "deploy-staging", Branch: "main", Trigger: "dave", Elapsed: "5m", Position: 2},
+		{Name: "security-scan", Branch: "main", Trigger: "ci-bot", Elapsed: "2m", Position: 3},
+	}
+	finished := []PipelineItem{
+		{Name: "lint-check", Branch: "main", Trigger: "alice", Duration: "52s", Success: true},
+		{Name: "unit-tests", Branch: "feature/auth", Trigger: "carol", Duration: "3m12s", Success: true},
+		{Name: "backend-ci", Branch: "hotfix/db", Trigger: "dave", Duration: "6m44s", Success: false},
+	}
+	stats := PipelineStats{
+		Running:        len(running),
+		Queued:         len(queued),
+		MaxConcurrency: 5,
+		FreeSlots:      2,
+		MaxWaitMin:     12,
+	}
+	return running, queued, finished, stats
+}
+
+// parseBool returns true if a form field equals "on" or "true".
+func parseBoolField(val string) bool {
+	return val == "on" || val == "true" || val == "1"
+}
+
+// parseIntField parses a form integer with a fallback default.
+func parseIntField(val string, def int) int {
+	n, err := strconv.Atoi(val)
+	if err != nil || n < 0 {
+		return def
+	}
+	return n
+}
+
+// PipelineQueue renders the pipeline queue kanban and handles alert config saves.
+func (a *adminController) PipelineQueue() {
+	rw, req := a.Ctx.ResponseWriter, a.Ctx.Request
+
+	// Handle POST: save alert configuration
+	if req.Method == http.MethodPost {
+		if err := req.ParseForm(); err == nil {
+			f := req.Form
+			cfg := PipelineAlertConfig{
+				QueueBacklogEnabled:   parseBoolField(f.Get("queue_backlog_enabled")),
+				QueueBacklogThreshold: parseIntField(f.Get("queue_backlog_threshold"), 10),
+				QueueBacklogSeverity:  f.Get("queue_backlog_severity"),
+				QueueBacklogChannels: NotifyChannels{
+					Email:    parseBoolField(f.Get("queue_backlog_ch_email")),
+					Webhook:  parseBoolField(f.Get("queue_backlog_ch_webhook")),
+					DingTalk: parseBoolField(f.Get("queue_backlog_ch_dingtalk")),
+				},
+				QueueBacklogCooldown: parseIntField(f.Get("queue_backlog_cooldown"), 30),
+
+				WaitTimeoutEnabled:   parseBoolField(f.Get("wait_timeout_enabled")),
+				WaitTimeoutThreshold: parseIntField(f.Get("wait_timeout_threshold"), 30),
+				WaitTimeoutSeverity:  f.Get("wait_timeout_severity"),
+				WaitTimeoutChannels: NotifyChannels{
+					Email:    parseBoolField(f.Get("wait_timeout_ch_email")),
+					Webhook:  parseBoolField(f.Get("wait_timeout_ch_webhook")),
+					DingTalk: parseBoolField(f.Get("wait_timeout_ch_dingtalk")),
+				},
+				WaitTimeoutCooldown: parseIntField(f.Get("wait_timeout_cooldown"), 15),
+
+				SlotExhaustEnabled:   parseBoolField(f.Get("slot_exhaust_enabled")),
+				SlotExhaustThreshold: parseIntField(f.Get("slot_exhaust_threshold"), 10),
+				SlotExhaustSeverity:  f.Get("slot_exhaust_severity"),
+				SlotExhaustChannels: NotifyChannels{
+					Email:    parseBoolField(f.Get("slot_exhaust_ch_email")),
+					Webhook:  parseBoolField(f.Get("slot_exhaust_ch_webhook")),
+					DingTalk: parseBoolField(f.Get("slot_exhaust_ch_dingtalk")),
+				},
+				SlotExhaustCooldown: parseIntField(f.Get("slot_exhaust_cooldown"), 20),
+
+				ExecTimeoutEnabled:   parseBoolField(f.Get("exec_timeout_enabled")),
+				ExecTimeoutThreshold: parseIntField(f.Get("exec_timeout_threshold"), 60),
+				ExecTimeoutSeverity:  f.Get("exec_timeout_severity"),
+				ExecTimeoutChannels: NotifyChannels{
+					Email:    parseBoolField(f.Get("exec_timeout_ch_email")),
+					Webhook:  parseBoolField(f.Get("exec_timeout_ch_webhook")),
+					DingTalk: parseBoolField(f.Get("exec_timeout_ch_dingtalk")),
+				},
+				ExecTimeoutCooldown: parseIntField(f.Get("exec_timeout_cooldown"), 10),
+
+				FailureRateEnabled:   parseBoolField(f.Get("failure_rate_enabled")),
+				FailureRateWindow:    parseIntField(f.Get("failure_rate_window"), 20),
+				FailureRateThreshold: parseIntField(f.Get("failure_rate_threshold"), 30),
+				FailureRateSeverity:  f.Get("failure_rate_severity"),
+				FailureRateChannels: NotifyChannels{
+					Email:    parseBoolField(f.Get("failure_rate_ch_email")),
+					Webhook:  parseBoolField(f.Get("failure_rate_ch_webhook")),
+					DingTalk: parseBoolField(f.Get("failure_rate_ch_dingtalk")),
+				},
+				FailureRateCooldown: parseIntField(f.Get("failure_rate_cooldown"), 60),
+
+				QueueGrowthEnabled:   parseBoolField(f.Get("queue_growth_enabled")),
+				QueueGrowthThreshold: parseIntField(f.Get("queue_growth_threshold"), 15),
+				QueueGrowthSeverity:  f.Get("queue_growth_severity"),
+				QueueGrowthChannels: NotifyChannels{
+					Email:    parseBoolField(f.Get("queue_growth_ch_email")),
+					Webhook:  parseBoolField(f.Get("queue_growth_ch_webhook")),
+					DingTalk: parseBoolField(f.Get("queue_growth_ch_dingtalk")),
+				},
+				QueueGrowthCooldown: parseIntField(f.Get("queue_growth_cooldown"), 30),
+
+				NotifyEmailRecipients: template.HTMLEscapeString(f.Get("notify_email_recipients")),
+				NotifySmtpHost:        template.HTMLEscapeString(f.Get("notify_smtp_host")),
+				NotifyWebhookURL:      template.HTMLEscapeString(f.Get("notify_webhook_url")),
+				NotifyDingTalkToken:   template.HTMLEscapeString(f.Get("notify_dingtalk_token")),
+			}
+			globalPipelineAlertConfig = cfg
+		}
+		// Return JSON for AJAX callers
+		if req.Header.Get("X-Requested-With") == "XMLHttpRequest" ||
+			req.URL.Query().Get("format") == "json" {
+			rw.Header().Set("Content-Type", "application/json")
+			rw.Write([]byte(`{"ok":true}`))
+			return
+		}
+	}
+
+	// Handle JSON stats request (for auto-refresh)
+	if req.URL.Query().Get("format") == "json" {
+		_, _, _, stats := mockPipelineData()
+		rw.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(rw, `{"stats":{"running":%d,"queued":%d,"free_slots":%d,"max_concurrency":%d,"max_wait_min":%d}}`,
+			stats.Running, stats.Queued, stats.FreeSlots, stats.MaxConcurrency, stats.MaxWaitMin)
+		return
+	}
+
+	running, queued, finished, stats := mockPipelineData()
+	data := map[interface{}]interface{}{
+		"Running":     running,
+		"Queued":      queued,
+		"Finished":    finished,
+		"Stats":       stats,
+		"AlertConfig": globalPipelineAlertConfig,
+	}
+	writeTemplate(rw, data, pipelineQueueTpl, pipelineQueueScriptsTpl)
+}
+
+// ── end Pipeline Queue & Alert Strategy ─────────────────────────────────────
+
 func writeTemplate(rw http.ResponseWriter, data map[interface{}]interface{}, tpls ...string) {
 	tmpl := template.Must(template.New("dashboard").Parse(dashboardTpl))
 	for _, tpl := range tpls {
